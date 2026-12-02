@@ -2,6 +2,7 @@ mod bridge;
 mod device;
 mod guard;
 mod profile;
+mod whep;
 use axum::{
     Json, Router,
     extract::{Request, State, WebSocketUpgrade},
@@ -38,6 +39,8 @@ struct App {
     health: Mutex<Value>,
     diagnostic_lock: Mutex<()>,
     stop: CancellationToken,
+    /// Open WHEP session on the external picture source, if any.
+    whep: Mutex<Option<String>>,
 }
 fn random() -> String {
     format!(
@@ -154,6 +157,69 @@ async fn socket(State(a): State<Arc<App>>, h: HeaderMap, ws: WebSocketUpgrade) -
         .max_frame_size(65536)
         .on_upgrade(move |socket| bridge::serve(socket, a))
 }
+fn video_error(detail: &str, code: StatusCode) -> Response {
+    (code, Json(json!({ "detail": detail }))).into_response()
+}
+/// Relay one WHEP offer to the profile's external picture source. The browser
+/// cannot choose the target, and only an active console session may open one.
+async fn whep_offer(State(a): State<Arc<App>>, body: String) -> Response {
+    if !a.live {
+        return video_error("The demo has no desktop stream.", StatusCode::CONFLICT);
+    }
+    if a.status.lock().await["state"] != "connected" {
+        return video_error("Connect the console first.", StatusCode::CONFLICT);
+    }
+    let Some(v) = profile::Profile::load(&a.profile)
+        .ok()
+        .and_then(|p| p.external_video)
+    else {
+        return video_error(
+            "This profile has no desktop stream configured.",
+            StatusCode::CONFLICT,
+        );
+    };
+    let mut slot = a.whep.lock().await;
+    if let Some(old) = slot.take() {
+        whep::delete(&v, &old).await;
+    }
+    match whep::offer(&v, &body).await {
+        Ok(answer) => {
+            *slot = answer.resource;
+            ([(header::CONTENT_TYPE, "application/sdp")], answer.sdp).into_response()
+        }
+        Err(e) => {
+            // A refused login or malformed exchange will not fix itself; an
+            // unreachable or not-yet-started desktop stream may.
+            let retryable = !matches!(
+                e,
+                "Desktop stream refused the saved viewer login."
+                    | "Invalid video offer."
+                    | "Invalid desktop stream answer."
+                    | "Invalid external video URL."
+            );
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "detail": e, "retryable": retryable })),
+            )
+                .into_response()
+        }
+    }
+}
+async fn close_external_video(a: &App) {
+    let Some(old) = a.whep.lock().await.take() else {
+        return;
+    };
+    if let Some(v) = profile::Profile::load(&a.profile)
+        .ok()
+        .and_then(|p| p.external_video)
+    {
+        whep::delete(&v, &old).await;
+    }
+}
+async fn whep_close(State(a): State<Arc<App>>) -> StatusCode {
+    close_external_video(&a).await;
+    StatusCode::NO_CONTENT
+}
 fn router(a: Arc<App>) -> Router {
     Router::new()
         .route(
@@ -190,6 +256,10 @@ fn router(a: Arc<App>) -> Router {
         .route("/api/session", post(session))
         .route("/api/console/status", get(status))
         .route("/api/console/ws", get(socket))
+        .route(
+            "/api/console/whep",
+            post(whep_offer).delete(whep_close),
+        )
         .layer(middleware::from_fn_with_state(a.clone(), protect))
         .with_state(a)
 }
@@ -375,6 +445,7 @@ async fn run() -> Result<()> {
         health: Mutex::new(json!({})),
         status: Mutex::new(json!({"state":"closed","input_armed":false,"error":null})),
         stop: CancellationToken::new(),
+        whep: Mutex::new(None),
     });
     let url = format!("http://{}/#{}", a.host, a.launch);
     let executable = fs::read(std::env::current_exe().map_err(|_| "Cannot locate executable.")?)
@@ -441,6 +512,7 @@ mod tests {
             health: Mutex::new(json!({})),
             status: Mutex::new(json!({"state":"closed"})),
             stop: CancellationToken::new(),
+            whep: Mutex::new(None),
         })
     }
     #[tokio::test]

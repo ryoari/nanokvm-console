@@ -1,0 +1,58 @@
+# MediaMTX configuration for the target computer (Windows).
+# Streams the primary display as low-latency H.264 over WebRTC (WHEP) so the
+# NanoKVM console can show it while input still goes through the NanoKVM.
+#
+# Before use, replace CHANGE_ME with a long random viewer password and put the
+# same password in the console profile's external_video section.
+# Requires ffmpeg 6.0+ (ddagrab) on PATH. Run at user logon, not as a service:
+# desktop duplication needs the interactive session.
+
+logLevel: warn
+
+# Only WebRTC is exposed to the network. RTSP is used locally by ffmpeg.
+rtsp: yes
+rtspAddress: 127.0.0.1:8554
+rtmp: no
+hls: no
+srt: no
+api: no
+metrics: no
+pprof: no
+playback: no
+
+webrtc: yes
+webrtcAddress: :8889
+webrtcLocalUDPAddress: :8189
+webrtcLocalTCPAddress: ""
+webrtcIPsFromInterfaces: yes
+
+authMethod: internal
+authInternalUsers:
+  # ffmpeg on this computer publishes the screen.
+  - user: any
+    pass:
+    ips: ['127.0.0.1/32', '::1/128']
+    permissions:
+      - action: publish
+        path: screen
+  # The console reads it with this login from any address.
+  - user: viewer
+    pass: CHANGE_ME
+    ips: []
+    permissions:
+      - action: read
+        path: screen
+
+paths:
+  screen:
+    # ddagrab repeats frames on a still screen (dup_frames), so the console's
+    # "picture is updating" check stays satisfied until capture really stops
+    # (lock screen, UAC prompt, crash). No B-frames: browsers need baseline.
+    runOnInit: >-
+      ffmpeg -hide_banner -loglevel error
+      -init_hw_device d3d11va
+      -filter_complex ddagrab=output_idx=0:framerate=30,hwdownload,format=bgra
+      -pix_fmt yuv420p -c:v libx264 -preset ultrafast -tune zerolatency
+      -profile:v baseline -bf 0 -g 60 -b:v 6M -maxrate 6M -bufsize 3M
+      -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:8554/screen
+    runOnInitRestart: yes

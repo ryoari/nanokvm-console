@@ -1,6 +1,8 @@
 'use strict';
 // Uses the shipped device's H.264 WebRTC and InputRouter interfaces.
 // The server-side Lean guard validates and encodes every input report.
+// With an external picture source (WHEP, relayed by the local server), input
+// still goes only through the device; it is enabled only while frames arrive.
 class ConsoleWorkbench {
   constructor(api, session) {
     this.api=api; this.session=session; this.current=null; this.opening=false; this.reading=false; this.lastError=null; this.retryCount=0; this.retryTimer=null;
@@ -31,7 +33,7 @@ class ConsoleWorkbench {
   }
   videoReady(s=this.current) {
     return !!(s && !s.closing && !s.fatalError && !s.trackLost && s.playing && s.pc?.connectionState==='connected' && this.video.videoWidth &&
-      (s.videoStatus===undefined || s.videoStatus===1));
+      (s.videoStatus===undefined || s.videoStatus===1) && (!s.external || s.fresh));
   }
   send(value,s=this.current) {
     if(s && s.ws.readyState===WebSocket.OPEN) s.ws.send(JSON.stringify(value));
@@ -44,7 +46,7 @@ class ConsoleWorkbench {
     this.input({op:'disarm'}); this.render();
   }
   cleanup(s) {
-    clearInterval(s.timer); clearTimeout(s.peerTimer); clearTimeout(s.trackTimer); s.timer=null; s.pc?.close();
+    clearInterval(s.timer); clearInterval(s.freshTimer); clearTimeout(s.peerTimer); clearTimeout(s.trackTimer); s.timer=null; s.pc?.close();
     if(this.current!==s) return;
     this.current=null; this.video.srcObject=null; this.keys.clear(); this.buttons=0;
     document.getElementById('consoleArm').disabled=true;
@@ -94,8 +96,9 @@ class ConsoleWorkbench {
       try {
         const v=JSON.parse(message.data);
         if(v.type==='ready') {
+          s.external=v.video==='external';
           const pc=new RTCPeerConnection({iceServers:[]}); s.pc=pc;
-          pc.onicecandidate=e=>{if(e.candidate&&this.current===s&&!s.closing)this.send({type:'signal',value:{event:'video-candidate',data:JSON.stringify(e.candidate)}},s)};
+          if(!s.external)pc.onicecandidate=e=>{if(e.candidate&&this.current===s&&!s.closing)this.send({type:'signal',value:{event:'video-candidate',data:JSON.stringify(e.candidate)}},s)};
           pc.ontrack=e=>{
             if(this.current!==s||s.closing||e.track.kind!=='video')return;
             const lost=()=>{if(this.current===s&&!s.closing){s.trackLost=true;s.error='Video stream stopped. Close and reconnect.';clearTimeout(s.trackTimer);s.trackTimer=setTimeout(()=>{if(this.current===s&&!s.closing&&s.trackLost){s.retryable=true;s.ws.close()}},10000);this.opening=false;this.disarm();this.say(s.error)}};
@@ -123,8 +126,9 @@ class ConsoleWorkbench {
           if(this.current!==s||s.closing)return;
           await pc.setLocalDescription(offer);
           if(this.current!==s||s.closing)return;
-          if(this.current===s&&!s.closing)this.send({type:'signal',value:{event:'video-offer',data:JSON.stringify(pc.localDescription)}},s);
           s.timer=setInterval(()=>this.send({type:'ping'},s),10000);
+          if(s.external){this.watchFrames(s);await this.externalOffer(s)}
+          else if(this.current===s&&!s.closing)this.send({type:'signal',value:{event:'video-offer',data:JSON.stringify(pc.localDescription)}},s);
         } else if(v.type==='signal'&&s.pc) {
           const signal=v.value;
           if(signal.event==='video-status'){
@@ -154,6 +158,40 @@ class ConsoleWorkbench {
         } else if(v.type==='error') {if(v.release_unconfirmed)this.releaseUnconfirmed=true;s.retryable=v.retryable===true;s.error=v.detail;s.fatalError=true;this.opening=false;this.disarm();this.say(v.detail)}
       } catch(e) {if(this.current!==s||s.closing)return;s.fatalError=true;s.error='Console negotiation failed. Close and reconnect.';this.opening=false;this.say(s.error);this.disarm()}
     };
+  }
+  // Non-trickle WHEP: send one complete offer through the local server.
+  async externalOffer(s) {
+    const pc=s.pc;
+    if(pc.iceGatheringState!=='complete')await this.bounded(new Promise(resolve=>{
+      const done=()=>{if(pc.iceGatheringState==='complete'){pc.removeEventListener('icegatheringstatechange',done);resolve()}};
+      pc.addEventListener('icegatheringstatechange',done)}),3000,'ICE gathering incomplete.').catch(()=>{});
+    if(this.current!==s||s.closing)return;
+    let detail=null,retryable=true;
+    try{
+      const r=await fetch('/api/console/whep',{method:'POST',headers:{'Content-Type':'application/sdp'},body:pc.localDescription.sdp,signal:AbortSignal.timeout(15000)});
+      const text=await r.text();
+      if(this.current!==s||s.closing)return;
+      if(r.ok)await pc.setRemoteDescription({type:'answer',sdp:text});
+      else{try{const v=JSON.parse(text);detail=v.detail;retryable=v.retryable!==false}catch{}detail=detail||'Desktop stream did not answer.'}
+    }catch(e){if(this.current!==s||s.closing)return;detail='Desktop stream did not answer.'}
+    if(!detail||this.current!==s||s.closing)return;
+    s.error=detail+' Close and reconnect.';s.fatalError=true;s.retryable=retryable;this.opening=false;this.disarm();this.say(s.error);s.ws.close();
+  }
+  // Input needs a picture that is still updating: a frozen desktop capture
+  // (lock screen, secure desktop, stopped stream) must not leave input enabled.
+  watchFrames(s) {
+    s.fresh=false;s.lastFrame=0;
+    const tick=()=>{
+      if(this.current!==s||s.closing)return;
+      s.lastFrame=performance.now();
+      if(!s.fresh){s.fresh=true;if(this.videoReady(s)){this.opening=false;this.say('Desktop picture is live. Input stays disabled until you enable it.')}this.render()}
+      this.video.requestVideoFrameCallback(tick);
+    };
+    this.video.requestVideoFrameCallback(tick);
+    s.freshTimer=setInterval(()=>{
+      if(this.current!==s||s.closing||!s.fresh)return;
+      if(performance.now()-s.lastFrame>2000){s.fresh=false;this.disarm();this.say('Desktop picture stopped updating. Input is disabled until it updates.')}
+    },250);
   }
   async bounded(promise, milliseconds, message) {
     let timer;
