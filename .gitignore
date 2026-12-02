@@ -8,3 +8,4 @@
 *.key
 /connection.json
 /launch.*
+/mcp/.venv/

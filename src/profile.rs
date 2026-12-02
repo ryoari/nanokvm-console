@@ -17,6 +17,39 @@ pub struct Profile {
     pub certificate_der: String,
     pub username: String,
     pub password: String,
+    /// Optional picture source used instead of the device's own capture.
+    /// Input still goes only through the device and the Lean guard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_video: Option<ExternalVideo>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalVideo {
+    pub whep_url: String,
+    pub username: String,
+    pub password: String,
+}
+impl ExternalVideo {
+    pub fn validate(&self) -> Result<url::Url> {
+        let u = url::Url::parse(&self.whep_url).map_err(|_| "Invalid external video URL.")?;
+        if u.scheme() != "http"
+            || u.host_str().is_none()
+            || !u.username().is_empty()
+            || u.password().is_some()
+            || u.query().is_some()
+            || u.fragment().is_some()
+            || u.path().len() < 2
+            || self.whep_url.len() > 512
+            || self.username.is_empty()
+            || self.password.is_empty()
+            || self.username.len() > 128
+            || self.password.len() > 256
+            || self.username.contains(':')
+        {
+            return Err("External video needs an http WHEP URL without credentials, query or fragment, and a read login.");
+        }
+        Ok(u)
+    }
 }
 pub fn default_path() -> Result<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
@@ -69,6 +102,9 @@ impl Profile {
             }
         }
         self.certificate()?;
+        if let Some(v) = &self.external_video {
+            v.validate()?;
+        }
         Ok(())
     }
     pub fn certificate(&self) -> Result<native_tls::Certificate> {
@@ -120,6 +156,7 @@ pub fn pair(path: &Path, endpoints: Vec<String>, device: String, certificate: &P
         certificate_der: STANDARD.encode(der),
         username,
         password,
+        external_video: None,
     };
     p.validate()?;
     let parent = path
@@ -163,6 +200,28 @@ mod tests {
             endpoint("https://127.0.0.1:443/").unwrap(),
             "https://127.0.0.1"
         );
+    }
+    #[test]
+    fn external_video_requires_plain_whep_url_and_login() {
+        let ok = |u: &str| ExternalVideo {
+            whep_url: u.into(),
+            username: "viewer".into(),
+            password: "secret".into(),
+        };
+        assert!(ok("http://192.0.2.10:8889/screen/whep").validate().is_ok());
+        for x in [
+            "https://desktop:8889/screen/whep",
+            "http://user:pass@desktop:8889/screen/whep",
+            "http://desktop:8889/screen/whep?x=1",
+            "http://desktop:8889/screen/whep#x",
+            "http://desktop:8889/",
+            "file:///etc/passwd",
+        ] {
+            assert!(ok(x).validate().is_err(), "{x}");
+        }
+        let mut v = ok("http://desktop:8889/screen/whep");
+        v.password.clear();
+        assert!(v.validate().is_err());
     }
     #[test]
     fn profile_refuses_public_permissions_and_symlinks() {

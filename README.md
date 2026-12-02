@@ -104,6 +104,9 @@ listener to a network. Use the private `launch.html` in the state directory if a
 browser cannot open automatically. The default state directory is
 `$HOME/.local/state/nanokvm-console`.
 
+If the target cannot send video to the NanoKVM, it can stream its own screen
+instead while input stays on the NanoKVM. See [desktop stream](docs/DESKTOP_STREAM.md).
+
 ## Verify on a target
 
 Open [tools/test-screen.html](tools/test-screen.html) on the target. Enter full

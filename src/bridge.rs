@@ -87,6 +87,7 @@ pub async fn serve(mut ws: WebSocket, app: Arc<App>) {
     }
     *app.status.lock().await = json!({"state":"connecting","input_armed":false,"error":null});
     let result = session(&mut ws, &app).await;
+    crate::close_external_video(&app).await;
     if let Err(e) = result {
         app.status.lock().await["error"] = json!(e);
         let _ = local(
@@ -107,16 +108,27 @@ async fn session(ws: &mut WebSocket, app: &Arc<App>) -> Result<()> {
     };
     connected(ws, app, guard, hid, video).await
 }
-async fn prepare(app: &Arc<App>) -> Result<(Guard, Socket, Socket)> {
+async fn prepare(app: &Arc<App>) -> Result<(Guard, Socket, Option<Socket>)> {
     let guard = Guard::start()?;
+    // With an external picture source the device's capture is not used at all:
+    // its status would otherwise report "no signal" and keep input disabled.
+    let external = crate::profile::Profile::load(&app.profile)?
+        .external_video
+        .is_some();
     let device = Device::login(&app.profile).await?;
     device.memory_off().await?;
-    device
-        .api("/api/stream/mode", Some(json!({"mode":"h264-webrtc"})))
-        .await?;
+    if !external {
+        device
+            .api("/api/stream/mode", Some(json!({"mode":"h264-webrtc"})))
+            .await?;
+    }
     let mut hid = device.socket("/api/ws").await?;
     send(&mut hid, Message::Binary(vec![0].into())).await?;
-    let video = device.socket("/api/stream/h264/webrtc").await?;
+    let video = if external {
+        None
+    } else {
+        Some(device.socket("/api/stream/h264/webrtc").await?)
+    };
     Ok((guard, hid, video))
 }
 async fn connected(
@@ -124,12 +136,12 @@ async fn connected(
     app: &Arc<App>,
     mut guard: Guard,
     mut hid: Socket,
-    mut video: Socket,
+    mut video: Option<Socket>,
 ) -> Result<()> {
     guard.event(json!({"op":"connected"})).await?;
     app.status.lock().await["state"] = json!("connected");
     let result=async{
-        local(ws,json!({"type":"ready","input_armed":false})).await?;
+        local(ws,json!({"type":"ready","input_armed":false,"video":if video.is_some(){"device"}else{"external"}})).await?;
         let mut activity=Instant::now();
         loop{
             tokio::select!{
@@ -140,21 +152,24 @@ async fn connected(
                     activity=Instant::now();
                     let v:Value=serde_json::from_str(&raw).map_err(|_|"Invalid browser message.")?;
                     match v["type"].as_str(){
-                        Some("signal")=>send(&mut video,Message::Text(signal(&v)?.to_string().into())).await?,
+                        Some("signal")=>{
+                            let s=signal(&v)?;
+                            send(video.as_mut().ok_or("Unsupported video signal.")?,Message::Text(s.to_string().into())).await?
+                        },
                         Some("input")=>{
                             let reply=input(&mut guard,&mut hid,guard::browser_event(&v)?,app).await?;
                             local(ws,json!({"type":"input-status","accepted":reply["accepted"],"armed":reply["armed"]==true})).await?;
                         },
                         Some("ping")=>{
                             send(&mut hid,Message::Binary(vec![0].into())).await?;
-                            send(&mut video,Message::Text(json!({"event":"heartbeat","data":""}).to_string().into())).await?;
+                            if let Some(video)=video.as_mut(){send(video,Message::Text(json!({"event":"heartbeat","data":""}).to_string().into())).await?;}
                             local(ws,json!({"type":"pong"})).await?;
                         },
                         Some("close")=>return Ok(()),
                         _=>return Err("Unsupported browser message.")
                     }
                 },
-                message=video.next()=>match message{
+                message=async{match video.as_mut(){Some(v)=>v.next().await,None=>std::future::pending().await}}=>match message{
                     Some(Ok(Message::Text(raw)))=>{
                         let v:Value=serde_json::from_str(&raw).map_err(|_|"Invalid video signal.")?;
                         if v["event"]=="video-status"{app.status.lock().await["video_status"]=v["data"].clone();}
@@ -174,7 +189,9 @@ async fn connected(
     // before socket closure; no global device logout or hardware reset is sent.
     let release = input(&mut guard, &mut hid, json!({"op":"close"}), app).await;
     let _ = timeout(Duration::from_secs(2), hid.close(None)).await;
-    let _ = timeout(Duration::from_secs(2), video.close(None)).await;
+    if let Some(mut video) = video {
+        let _ = timeout(Duration::from_secs(2), video.close(None)).await;
+    }
     guard.stop().await;
     if release.is_err() {
         app.status.lock().await["release_unconfirmed"] = json!(true);
@@ -216,7 +233,11 @@ mod tests {
 
     #[tokio::test]
     async fn browser_loss_disarm_and_shutdown_release_keys_and_buttons() {
-        for release in ["browser_loss", "disarm", "server_shutdown"] {
+        // External mode has no device video socket; release must be identical.
+        for (release, external) in ["browser_loss", "disarm", "server_shutdown"]
+            .into_iter()
+            .flat_map(|r| [(r, false), (r, true)])
+        {
             let app = Arc::new(App {
                 token: String::new(),
                 launch: String::new(),
@@ -230,6 +251,7 @@ mod tests {
                 health: Mutex::new(json!({})),
                 status: Mutex::new(json!({})),
                 stop: tokio_util::sync::CancellationToken::new(),
+                whep: Mutex::new(None),
             });
             let (hid, mut receiver) = pair().await;
             let (video, _video_peer) = pair().await;
@@ -257,7 +279,7 @@ mod tests {
                         ws.on_upgrade(move |mut ws| async move {
                             let (hid, video) = sockets.lock().await.take().unwrap();
                             let result =
-                                connected(&mut ws, &app, Guard::start().unwrap(), hid, video).await;
+                                connected(&mut ws, &app, Guard::start().unwrap(), hid, (!external).then_some(video)).await;
                             done.send(result).await.unwrap();
                         })
                     }
@@ -271,6 +293,10 @@ mod tests {
                 .unwrap();
             let ready = browser.next().await.unwrap().unwrap();
             assert!(ready.to_text().unwrap().contains("ready"));
+            assert_eq!(
+                ready.to_text().unwrap().contains(r#""video":"external""#),
+                external
+            );
             for event in [
                 json!({"op":"keyboard","modifier":0,"keys":[4]}),
                 json!({"op":"arm"}),
